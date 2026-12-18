@@ -12,6 +12,7 @@
 // Run with: node test/client.test.js
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import assert from 'assert';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -65,7 +66,9 @@ const listen = () => { tones = []; };
 // installed as a module. Node has no loader hook here, so instead the real
 // module is imported and its io() replaced would not work — main.js is loaded
 // through a tiny shim module written beside it in a temp dir.
-const tmp = fs.mkdtempSync(path.join(root, '.client-test-'));
+// In the system temp dir rather than the repo, so a run never leaves a folder
+// behind in the project when deleting files there isn't allowed.
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mt-client-test-'));
 process.on('exit', () => fs.rmSync(tmp, { recursive: true, force: true }));
 fs.mkdirSync(path.join(tmp, 'node_modules', 'socket.io-client'), { recursive: true });
 fs.writeFileSync(path.join(tmp, 'node_modules', 'socket.io-client', 'package.json'),

@@ -109,6 +109,14 @@ const DISCONNECT_BOT_MS = Number(process.env.MT_DISCONNECT_BOT_MS) || 15_000;
 // including the case where the only human at a table of AI players drops.
 const EMPTY_ROOM_MS = Number(process.env.MT_EMPTY_ROOM_MS) || 30 * 60_000;
 
+// How long a lobby seat is held for a player whose connection drops before the
+// game starts. A phone browser sent to the background — to text the room code
+// to everyone, say — loses its connection within a minute. The lobby used to
+// drop that seat on the spot, and when it was the host on their own it deleted
+// the whole room, so the code everyone had just been sent stopped working.
+// Env-overridable only so test/rejoin.test.js can run the expiry quickly.
+const LOBBY_HOLD_MS = Number(process.env.MT_LOBBY_HOLD_MS) || 5 * 60_000;
+
 function makeCode() {
   const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
   let code = '';
@@ -183,11 +191,62 @@ function updateEmptyRoomTimer(room) {
   room.emptyTimer = setTimeout(() => {
     room.emptyTimer = null;
     if (anyoneConnected(room)) return;
-    if (room.botTimer) clearTimeout(room.botTimer);
-    if (room.diceTimer) clearTimeout(room.diceTimer);
-    for (const s of room.seats) if (s.disconnectTimer) clearTimeout(s.disconnectTimer);
-    rooms.delete(room.code);
+    closeRoom(room);
   }, EMPTY_ROOM_MS);
+}
+
+function closeRoom(room) {
+  if (room.botTimer) clearTimeout(room.botTimer);
+  if (room.diceTimer) clearTimeout(room.diceTimer);
+  if (room.emptyTimer) clearTimeout(room.emptyTimer);
+  for (const s of room.seats) if (s.disconnectTimer) clearTimeout(s.disconnectTimer);
+  rooms.delete(room.code);
+}
+
+// The host has gone; hand the room to a human who is actually connected, if
+// there is one. With nobody else here the host keeps it, so a host who steps
+// away from an empty lobby comes back to a room they can still start.
+function passHostIfAway(room) {
+  if (room.seats.some((s) => s.socketId != null && s.socketId === room.hostId)) return;
+  const other = room.seats.find((s) => !s.isBot && s.socketId);
+  if (other) room.hostId = other.socketId;
+}
+
+// A lobby seat whose player didn't come back within LOBBY_HOLD_MS. Lobby seat
+// numbers aren't load-bearing yet (every client is told its own seat on each
+// broadcast, see `you` below), so it is simply removed. The room goes with it
+// once no human is left in it, connected or held.
+function dropHeldLobbySeat(room, seatObj) {
+  seatObj.disconnectTimer = null;
+  if (room.game || seatObj.socketId != null) return;
+  const i = room.seats.indexOf(seatObj);
+  if (i === -1) return;
+  room.seats.splice(i, 1);
+  if (!room.seats.some((s) => s.humanName != null)) return closeRoom(room);
+  passHostIfAway(room);
+  broadcast(room);
+}
+
+// Mid-game the seat is never given up — it is held for them, briefly as an
+// empty chair and then played by the AI, until they re-enter the room code.
+function scheduleAiCover(room, seat) {
+  const seatObj = room.seats[seat];
+  if (seatObj.disconnectTimer) clearTimeout(seatObj.disconnectTimer);
+  seatObj.disconnectTimer = setTimeout(() => {
+    seatObj.disconnectTimer = null;
+    if (seatObj.socketId != null || seatObj.isBot) return;
+    seatObj.isBot = true;
+    seatObj.name = `${seatObj.humanName} (AI)`;
+    const player = room.game?.players?.[seat];
+    if (player) {
+      player.isBot = true;
+      player.name = seatObj.name;
+      room.game.log.push(`${seatObj.humanName} disconnected — the AI is playing their seat until they return.`);
+    }
+    broadcast(room);
+    scheduleBots(room);
+    scheduleDicePhase(room);
+  }, DISCONNECT_BOT_MS);
 }
 
 function lobbyView(room) {
@@ -208,8 +267,17 @@ function lobbyView(room) {
   };
 }
 
+// Each seated socket is also told which seat is its own (`you`). A client used
+// to keep the seat number it was handed when it joined, but lobby seats are
+// removed when someone leaves or is removed by the host, and everyone after
+// them shifts down one — so a client could start the game believing it was
+// someone else's seat. Every socket in the room channel holds a seat, so
+// sending per seat reaches everyone.
 function broadcast(room) {
-  io.to(room.code).emit('room', { lobby: lobbyView(room), state: room.game });
+  const lobby = lobbyView(room);
+  room.seats.forEach((s, i) => {
+    if (s.socketId) io.to(s.socketId).emit('room', { lobby, state: room.game, you: i });
+  });
 }
 
 // ---- bot driver -------------------------------------------------------------
@@ -460,6 +528,7 @@ io.on('connection', (socket) => {
     if (room.game) return cb?.({ error: 'The game has already started.' });
     if (!room.seats[seat] || room.seats[seat].socketId === room.hostId) return cb?.({ error: 'Cannot remove that seat.' });
     const [gone] = room.seats.splice(seat, 1);
+    if (gone.disconnectTimer) clearTimeout(gone.disconnectTimer);
     if (gone.socketId) {
       const s = io.sockets.sockets.get(gone.socketId);
       if (s) {
@@ -479,6 +548,12 @@ io.on('connection', (socket) => {
     if (room.seats.length < 2) return cb?.({ error: 'You need at least 2 seats (add an AI player?).' });
     room.game = createGame({
       players: room.seats.map((s) => ({ name: s.name, isBot: s.isBot })),
+    });
+    // Anyone whose lobby seat is still being held is now simply absent from a
+    // game in progress: the AI covers for them after the usual short grace and
+    // they can take the seat back with the room code, as after any drop.
+    room.seats.forEach((s, i) => {
+      if (!s.isBot && s.socketId == null) scheduleAiCover(room, i);
     });
     cb?.({ ok: true });
     broadcast(room);
@@ -512,42 +587,18 @@ io.on('connection', (socket) => {
     seatObj.socketId = null;
 
     if (!room.game) {
-      // Lobby: nothing to come back to yet, so drop the seat entirely (host
-      // leaving hands the room to whoever is left, or deletes it if empty).
-      room.seats.splice(seat, 1);
-      const humans = room.seats.filter((s) => !s.isBot && s.socketId);
-      if (humans.length === 0) {
-        if (room.emptyTimer) clearTimeout(room.emptyTimer);
-        rooms.delete(room.code);
-        return;
-      }
-      if (socket.id === room.hostId) room.hostId = humans[0].socketId;
+      // Lobby: hold the seat for LOBBY_HOLD_MS rather than dropping it. The
+      // reconnecting page (or the player re-entering the code under the same
+      // name) is matched straight back into it, host role included.
+      if (seatObj.disconnectTimer) clearTimeout(seatObj.disconnectTimer);
+      seatObj.disconnectTimer = setTimeout(() => dropHeldLobbySeat(room, seatObj), LOBBY_HOLD_MS);
+      passHostIfAway(room);
       broadcast(room);
       return;
     }
 
-    // Mid-game the seat is never given up — it is held for them, briefly as an
-    // empty chair and then played by the AI, until they re-enter the room code.
-    seatObj.disconnectTimer = setTimeout(() => {
-      seatObj.disconnectTimer = null;
-      if (seatObj.socketId != null || seatObj.isBot) return;
-      seatObj.isBot = true;
-      seatObj.name = `${seatObj.humanName} (AI)`;
-      const player = room.game?.players?.[seat];
-      if (player) {
-        player.isBot = true;
-        player.name = seatObj.name;
-        room.game.log.push(`${seatObj.humanName} disconnected — the AI is playing their seat until they return.`);
-      }
-      broadcast(room);
-      scheduleBots(room);
-      scheduleDicePhase(room);
-    }, DISCONNECT_BOT_MS);
-
-    if (socket.id === room.hostId) {
-      const other = room.seats.find((s) => !s.isBot && s.socketId);
-      if (other) room.hostId = other.socketId;
-    }
+    scheduleAiCover(room, seat);
+    passHostIfAway(room);
     updateEmptyRoomTimer(room);
     broadcast(room);
   });

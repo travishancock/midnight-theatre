@@ -17,6 +17,11 @@ let view = { lobby: null, state: null };
 // to say which absent seat we're taking back: { code, seats: [{seat, name,
 // playedByAi}] }. Rendering this replaces the welcome screen until it clears.
 let rejoin = null;
+// What the welcome screen's room-code box holds: the code a join link brought
+// (?room=K7PQ), or what the player last typed there. Never the code of some
+// earlier session — the box holds four characters, so one that opened already
+// full couldn't be typed into, and players took it for a broken join screen.
+let draftCode = codeFromUrl();
 let assetVersion = ''; // from /api/cards — appended to card image URLs so a browser always fetches fresh art after a deploy that changes it, even under an unchanged filename
 
 // Transient UI state
@@ -65,6 +70,18 @@ async function boot() {
     const prevLogLen = view.state?.log?.length ?? 0;
     const prevTurns = view.state?.turnsCompleted ?? 0;
     view = payload;
+    // The server says which seat is ours on every push. Lobby seats shift down
+    // when someone ahead of us leaves, so the number we were given at join
+    // time can't be trusted on its own; and our name is the one the server
+    // seated us under ("Travis 2"), which is what an auto-rejoin must match.
+    if (payload.you != null) {
+      my.seat = payload.you;
+      const mine = payload.lobby?.seats?.[payload.you];
+      if (mine?.humanName && mine.humanName !== my.name) {
+        my.name = mine.humanName;
+        remember(my.name, my.code);
+      }
+    }
     if (view.state && view.state.version !== prevVersion) {
       resetTransientUi();
       if (!isFirstState) {
@@ -85,6 +102,8 @@ async function boot() {
   socket.on('kicked', () => {
     my = { code: null, seat: null, name: my.name };
     view = { lobby: null, state: null };
+    draftCode = '';
+    setUrlRoom(null);
     render();
   });
   socket.on('disconnect', () => toast('Connection lost — trying to reconnect…'));
@@ -422,23 +441,48 @@ function cardTitle(c) {
 
 function renderWelcome() {
   const last = recall();
+  const invited = codeFromUrl();
   app.innerHTML = `
     <div class="welcome">
       <h1>The Midnight Theatre</h1>
-      <p class="tag">Build the most legendary troupe under the big top.</p>
+      ${invited
+        ? `<p class="tag">You're invited to room <span class="code">${esc(invited)}</span> — put in your name and tap Join.</p>`
+        : `<p class="tag">Build the most legendary troupe under the big top.</p>`}
       <div class="panel">
         <label>Your name <input id="nameInput" maxlength="24" value="${esc(my.name || last.name)}" placeholder="e.g. Travis"/></label>
         <div class="row">
-          <button id="createBtn" class="primary">Create a room</button>
+          <button id="createBtn" class="${invited ? '' : 'primary'}">Create a room</button>
         </div>
         <div class="row join-row">
-          <input id="codeInput" maxlength="4" placeholder="ROOM CODE" style="text-transform:uppercase" value="${esc(last.code)}"/>
-          <button id="joinBtn">Join</button>
+          <input id="codeInput" placeholder="ROOM CODE" style="text-transform:uppercase" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" value="${esc(draftCode)}"/>
+          <button id="joinBtn" class="${invited ? 'primary' : ''}">Join</button>
         </div>
+        <div id="resumeRow"></div>
         <p class="hint">Same box either way — if you were dropped from a game that's still running, put the code back in to take your seat again. The AI covers for you while you're away.</p>
       </div>
     </div>`;
   const name = () => document.getElementById('nameInput').value.trim() || 'Player';
+  const codeBox = document.getElementById('codeInput');
+  // Tapping a box that already holds a code (from an invite link, or a typo
+  // left after "No room with that code") selects it, so typing replaces it.
+  // The timeout is for iOS, which places the caret after focus and would undo
+  // a select() made during it; the value check stops it selecting — and so
+  // overwriting — a first keystroke that landed in between.
+  codeBox.addEventListener('focus', () => {
+    const held = codeBox.value;
+    if (held) setTimeout(() => { if (codeBox.value === held) codeBox.select(); }, 0);
+  });
+  codeBox.addEventListener('input', (e) => {
+    // A code is four letters/digits. Typing into a full box starts a new code
+    // rather than being silently refused; a paste with spaces or lower case is
+    // cleaned up; anything longer keeps its last four characters.
+    let v = cleanCode(codeBox.value);
+    if (draftCode.length === 4 && e.inputType === 'insertText' && e.data && v.length > 4) v = cleanCode(e.data);
+    if (v.length > 4) v = v.slice(-4);
+    if (v !== codeBox.value) codeBox.value = v;
+    draftCode = v;
+  });
+  if (!invited) offerResume(last, name);
   document.getElementById('createBtn').onclick = () => {
     my.name = name();
     socket.emit('createRoom', { name: my.name }, (res) => {
@@ -448,12 +492,18 @@ function renderWelcome() {
   };
   const doJoin = () => {
     my.name = name();
-    const code = document.getElementById('codeInput').value.trim().toUpperCase();
+    const code = cleanCode(codeBox.value);
     if (!code) return toast('Enter a room code first.');
+    draftCode = code;
     joinWithCode(code);
   };
   document.getElementById('joinBtn').onclick = doJoin;
-  document.getElementById('codeInput').onkeydown = (e) => e.key === 'Enter' && doJoin();
+  // Not `onkeydown = (e) => e.key === 'Enter' && doJoin()`: an on-handler that
+  // returns false cancels the event, so for every key but Enter that version
+  // swallowed the keystroke and nothing could be typed into the box at all.
+  codeBox.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') doJoin();
+  });
 }
 
 function joinWithCode(code, seat) {
@@ -468,10 +518,12 @@ function joinWithCode(code, seat) {
     if (res?.error) {
       // Includes the auto-rejoin case where the room is simply gone — drop
       // back to the welcome screen rather than leaving a dead board on screen.
+      // The code stays in the box so a typo can be fixed rather than retyped.
       rejoin = null;
       my.code = null;
       my.seat = null;
       view = { lobby: null, state: null };
+      setUrlRoom(null);
       render();
       return toast(res.error);
     }
@@ -484,6 +536,71 @@ function enterRoom(res) {
   my.code = res.code;
   my.seat = res.seat;
   remember(my.name, my.code);
+  // The address bar now IS the join link, so "share this page's address" works
+  // and a refresh comes back to the same room with the code already filled in.
+  setUrlRoom(res.code);
+}
+
+// A function declaration, not a const: draftCode is initialised from the URL
+// at the top of the file, before a const defined down here would exist.
+function cleanCode(v) {
+  return String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function codeFromUrl() {
+  try {
+    return cleanCode(new URLSearchParams(location.search).get('room')).slice(0, 4);
+  } catch {
+    return '';
+  }
+}
+
+function setUrlRoom(code) {
+  try {
+    const u = new URL(location.href);
+    if (code) u.searchParams.set('room', code);
+    else u.searchParams.delete('room');
+    history.replaceState(null, '', u.pathname + u.search + u.hash);
+  } catch {}
+}
+
+const inviteLink = (code) => `${location.origin}/?room=${encodeURIComponent(code)}`;
+
+// The room this browser was last in, offered as a button — but only once the
+// server confirms it still exists, so a dead code from last week never shows.
+function offerResume(last, name) {
+  if (!last.code || last.code === draftCode) return;
+  socket.emit('roomInfo', { code: last.code }, (res) => {
+    const row = document.getElementById('resumeRow');
+    if (!res?.ok || !row || view.lobby) return;
+    row.innerHTML = `
+      <div class="row">
+        <button id="resumeBtn">Back to room <span class="code">${esc(res.code)}</span></button>
+      </div>`;
+    document.getElementById('resumeBtn').onclick = () => {
+      my.name = name();
+      joinWithCode(res.code);
+    };
+  });
+}
+
+// Share on a phone (the share sheet goes straight to Messages), copy anywhere
+// else; if the clipboard is refused, select the link so it can be copied by hand.
+function shareInvite(code) {
+  const url = inviteLink(code);
+  const touch = typeof matchMedia === 'function' && matchMedia('(hover: none)').matches;
+  if (touch && navigator.share) {
+    navigator.share({ title: 'The Midnight Theatre', text: `Join my game of The Midnight Theatre — room ${code}`, url }).catch(() => {});
+    return;
+  }
+  const fallback = () => {
+    const box = document.getElementById('inviteLink');
+    if (box) box.select();
+    toast('Copy the highlighted link and send it to the other players.');
+  };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(url).then(() => toast('Link copied — paste it to the other players.'), fallback);
+  } else fallback();
 }
 
 // The seat picker: shown when someone re-enters the code of a game in
@@ -544,11 +661,15 @@ function renderLobby() {
       <h1>The Midnight Theatre</h1>
       <div class="panel">
         <h2>Room <span class="code">${esc(L.code)}</span></h2>
-        <p class="hint">Share this code (or this page's address) with the other players.</p>
+        <p class="hint">Send the other players this link — it opens straight into this room. Or they can type the code on the home page.</p>
+        <div class="row invite-row">
+          <input id="inviteLink" readonly value="${esc(inviteLink(L.code))}"/>
+          <button id="shareInvite" class="small">${typeof matchMedia === 'function' && matchMedia('(hover: none)').matches && navigator.share ? 'Share link' : 'Copy link'}</button>
+        </div>
         <ul class="seatlist">
           ${L.seats.map((s) => `
             <li>
-              <span>${esc(s.name)} ${s.isHost ? '· host' : ''} ${s.isBot ? '· AI' : ''} ${!s.connected && !s.isBot ? '· disconnected' : ''}</span>
+              <span>${esc(s.name)} ${s.isHost ? '· host' : ''} ${s.isBot ? '· AI' : ''} ${!s.connected && !s.isBot ? '<span class="hint">· stepped away, seat held</span>' : ''}</span>
               ${iAmHost && !s.isHost ? `<button class="small" data-remove="${s.seat}">remove</button>` : ''}
             </li>`).join('')}
         </ul>
@@ -561,6 +682,8 @@ function renderLobby() {
         : `<p class="hint">Waiting for the host to start the game…</p>`}
       </div>
     </div>`;
+  document.getElementById('shareInvite').onclick = () => shareInvite(L.code);
+  document.getElementById('inviteLink').onfocus = (e) => e.target.select();
   if (iAmHost) {
     document.getElementById('addBotBtn')?.addEventListener('click', () => socket.emit('addBot', {}, (r) => r?.error && toast(r.error)));
     document.getElementById('startBtn')?.addEventListener('click', () => socket.emit('startGame', {}, (r) => r?.error && toast(r.error)));
